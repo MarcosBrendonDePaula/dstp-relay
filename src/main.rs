@@ -222,6 +222,10 @@ struct AppState {
     pushed_commands: Mutex<HashMap<String, Vec<Value>>>,
 
     identity: Identity,
+    /// The panel's clock minus ours, learnt when it refuses a signature.
+    clock_offset: AtomicI64,
+    /// The panel accepted this connection's signature: only then syncs go through it.
+    ws_signed: AtomicBool,
     /// Set when the upstream is not the panel this relay was paired with: nothing is sent.
     blocked: AtomicBool,
     /// What the last pairing or authentication said, for the dashboard.
@@ -305,7 +309,20 @@ async fn connect_ws(state: Arc<AppState>) {
             Ok((ws_stream, _)) => {
                 reconnect_delay = 1000;
                 println!("[relay-ws] connected to {}", url);
-                state.ws_ready.store(true, Ordering::SeqCst);
+                // ready once the panel accepts the signature; an older panel never asks, so after a moment
+                state.ws_signed.store(false, Ordering::SeqCst);
+                let opened = state.clone();
+                tokio::spawn(async move {
+                    for _ in 0..30 {
+                        if opened.ws_signed.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    if opened.ws_tx.lock().await.is_some() {
+                        opened.ws_ready.store(true, Ordering::SeqCst);
+                    }
+                });
 
                 let (mut write, mut read) = ws_stream.split();
                 let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
@@ -383,7 +400,7 @@ async fn handle_ws_message(state: &Arc<AppState>, txt: &str) {
     match msg.get("type").and_then(|t| t.as_str()) {
         Some("challenge") => {
             if let Some(nonce) = msg.get("nonce").and_then(|n| n.as_str()) {
-                let time = now_ms();
+                let time = now_ms() + state.clock_offset.load(Ordering::SeqCst);
                 let answer = json!({ "type": "auth", "key": state.identity.public_key(), "time": time,
                     "signature": state.identity.sign_ws(nonce, time) });
                 if let Some(sender) = state.ws_tx.lock().await.as_ref() {
@@ -393,10 +410,18 @@ async fn handle_ws_message(state: &Arc<AppState>, txt: &str) {
             return;
         }
         Some("auth.error") => {
-            say(state, "O painel nao aceitou a assinatura: confira o relogio deste computador");
+            if let Some(panel) = msg.get("time").and_then(|t| t.as_i64()) {
+                state.clock_offset.store(panel - now_ms(), Ordering::SeqCst);
+            }
+            say(state, "O painel nao aceitou a assinatura; tentando de novo");
+            // drop the socket: the next one signs with the panel's time
+            *state.ws_tx.lock().await = None;
             return;
         }
-        Some("auth.ok") => return,
+        Some("auth.ok") => {
+            state.ws_signed.store(true, Ordering::SeqCst);
+            return;
+        }
         _ => {}
     }
 
@@ -531,6 +556,12 @@ async fn handle(
             .unwrap());
     }
 
+    let host = req.headers().get("host").and_then(|h| h.to_str().ok()).unwrap_or("");
+    let host = host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host);
+    if req.headers().contains_key("origin") || !(host.is_empty() || host == "127.0.0.1" || host == "localhost") {
+        return Ok(Response::builder().status(StatusCode::FORBIDDEN).body(full("")).unwrap());
+    }
+
     // Read request body up front (needed for both WS fast-path and HTTP).
     let req_headers = req.headers().clone();
     let body_bytes = match req.into_body().collect().await {
@@ -578,7 +609,7 @@ async fn handle(
         // compression. Otherwise the upstream's gzip/br body would be forwarded
         // compressed and DST's libcurl (which doesn't decode) gets garbage.
         // x-dstp-key and friends are ours to set: whatever came in is dropped
-        if n == "host" || n == "connection" || n == "content-length" || n == "accept-encoding" || n.starts_with("x-dstp-") {
+        if n == "host" || n == "connection" || n == "content-length" || n == "accept-encoding" || n == "x-forwarded-for" || n.starts_with("x-dstp-") {
             continue;
         }
         if let (Ok(hn), Ok(hv)) = (
@@ -591,13 +622,6 @@ async fn handle(
     if let Ok(hv) = reqwest::header::HeaderValue::from_str(&upstream_host) {
         headers.insert(reqwest::header::HOST, hv);
     }
-    let xff = req_headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("127.0.0.1");
-    if let Ok(hv) = reqwest::header::HeaderValue::from_str(xff) {
-        headers.insert("x-forwarded-for", hv);
-    }
     headers.insert("x-dstp-relay", reqwest::header::HeaderValue::from_static("1"));
     if let Some(token) = &state.cfg.token {
         if let Ok(hv) = reqwest::header::HeaderValue::from_str(token) {
@@ -606,7 +630,7 @@ async fn handle(
     }
 
     if method == hyper::Method::POST && path == "/api/dst/sync" {
-        let time = now_ms();
+        let time = now_ms() + state.clock_offset.load(Ordering::SeqCst);
         for (name, value) in [
             ("x-dstp-key", state.identity.public_key()),
             ("x-dstp-time", time.to_string()),
@@ -647,6 +671,11 @@ async fn handle(
             // reqwest auto-decompresses; we rebuild headers cleanly so DST's
             // libcurl doesn't try to re-decompress plain bytes.
             let bytes = res.bytes().await.unwrap_or_default();
+            if status.as_u16() == 503 {
+                if let Some(panel) = serde_json::from_slice::<Value>(&bytes).ok().and_then(|v| v.get("time").and_then(|t| t.as_i64())) {
+                    state.clock_offset.store(panel - now_ms(), Ordering::SeqCst);
+                }
+            }
 
             if state.verbose {
                 println!(
@@ -730,6 +759,17 @@ async fn try_ws_sync(state: &Arc<AppState>, body_bytes: &Bytes) -> Option<Respon
     };
     state.metrics.lock().await.record(started.elapsed().as_secs_f64() * 1000.0);
     state.last_sync_transport.store(1, Ordering::SeqCst); // 1 = WS
+
+    // A refusal must not reach the mod as delivered: it keeps its events on a 503.
+    if response.get("error").and_then(|e| e.as_str()) == Some("relay_key_required") {
+        return Some(
+            Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .header("content-type", "application/json")
+                .body(full(response.to_string()))
+                .unwrap(),
+        );
+    }
 
     // Merge + dedupe local (pushed) and remote (drained) commands.
     let mut by_key: HashMap<String, Value> = HashMap::new();
@@ -1125,8 +1165,14 @@ async fn main() {
     let identity = match Identity::load(&home) {
         Ok(id) => id,
         Err(e) => {
-            eprintln!("[relay] ERRO: nao consegui ler ou criar a chave: {}", e);
-            std::process::exit(1);
+            eprintln!("[relay] AVISO: nao consegui ler ou criar a chave ({}). Sigo sem pareamento guardado.", e);
+            match Identity::temporary() {
+                Ok(id) => id,
+                Err(e) => {
+                    eprintln!("[relay] ERRO: sem numeros aleatorios do sistema: {}", e);
+                    std::process::exit(1);
+                }
+            }
         }
     };
     // `--pair CODIGO` (or DSTP_PAIR): pair once, then run as usual.
@@ -1154,6 +1200,8 @@ async fn main() {
         ws_pending: Mutex::new(HashMap::new()),
         pushed_commands: Mutex::new(HashMap::new()),
         identity,
+        clock_offset: AtomicI64::new(0),
+        ws_signed: AtomicBool::new(false),
         blocked: AtomicBool::new(elsewhere),
         notice: std::sync::Mutex::new(String::new()),
     });

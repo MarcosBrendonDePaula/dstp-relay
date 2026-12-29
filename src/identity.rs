@@ -21,6 +21,13 @@ impl Identity {
         Identity { key: SigningKey::from_bytes(&seed) }
     }
 
+    /// A key that is not written anywhere: the relay still runs when its folder is read-only.
+    pub fn temporary() -> std::io::Result<Self> {
+        let mut seed = [0u8; 32];
+        getrandom::getrandom(&mut seed).map_err(|e| std::io::Error::other(e.to_string()))?;
+        Ok(Self::from_seed(seed))
+    }
+
     /// Reads the key in `dir`, making one the first time.
     pub fn load(dir: &Path) -> std::io::Result<Self> {
         let path = dir.join(KEY_FILE);
