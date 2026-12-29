@@ -1,6 +1,6 @@
 [package]
 name = "dstp-relay"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "Tiny HTTP proxy bridging the DST mod to a remote DSTP backend"
 
@@ -20,6 +20,11 @@ futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 url = "2"
+# The relay's own key (src/identity.rs).
+ed25519-dalek = "2"
+sha2 = "0.10"
+base64 = "0.22"
+getrandom = "0.2"
 # Interactive TUI dashboard (flicker-free double-buffering, keyboard input).
 ratatui = "0.29"
 crossterm = "0.28"

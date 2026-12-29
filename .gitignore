@@ -1,2 +1,5 @@
 /target
 *.exe
+# the relay's private key and the panel it was paired with
+dstp-relay.key
+dstp-relay.paired

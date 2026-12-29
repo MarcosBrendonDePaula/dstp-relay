@@ -84,3 +84,13 @@ The release CI builds all three on native runners.
 - The relay binds to `127.0.0.1` only — never exposed to LAN/WAN.
 - All traffic is TLS terminated at the upstream if it's HTTPS.
 - If your backend requires auth, use `DSTP_TOKEN` so the backend can verify requests come from a legitimate relay, not a stray script.
+
+## Protect your server (pairing)
+
+On the panel, open the account menu → **Protect the server** and generate a code. With the relay open, press
+`p`, type the code and press Enter (or start it with `dstp-relay --pair CODE`). From then on only this relay
+can speak for that server.
+
+The relay keeps its private key in `dstp-relay.key` and the panel address in `dstp-relay.paired`, next to the
+executable. Keep the key file private; if it is lost or copied, unpair on the panel and pair again. If the
+panel address changes, the relay stops sending until you pair again.

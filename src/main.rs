@@ -14,6 +14,8 @@
 //! This is a 1:1 port of the original relay.ts (Bun) to Rust, for a ~400KB
 //! binary instead of 116MB.
 
+mod identity;
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
@@ -32,6 +34,8 @@ use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio_tungstenite::tungstenite::Message;
+
+use crate::identity::Identity;
 
 // ─── Baked defaults ─────────────────────────────────────────────────────
 // Edit these before `cargo build --release` to embed your production upstream.
@@ -216,6 +220,54 @@ struct AppState {
     ws_pending: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
     // Local command buffer keyed by shard_id (pushed by backend over WS).
     pushed_commands: Mutex<HashMap<String, Vec<Value>>>,
+
+    identity: Identity,
+    /// Set when the upstream is not the panel this relay was paired with: nothing is sent.
+    blocked: AtomicBool,
+    /// What the last pairing or authentication said, for the dashboard.
+    notice: std::sync::Mutex<String>,
+}
+
+fn say(state: &AppState, text: &str) {
+    if state.verbose {
+        println!("[relay] {}", text);
+    }
+    if let Ok(mut notice) = state.notice.lock() {
+        *notice = text.to_string();
+    }
+}
+
+/// Shows the code to the panel, signed with this relay's key. On success the panel address is pinned.
+async fn pair(state: Arc<AppState>, code: String) -> bool {
+    let code = code.trim().to_uppercase();
+    let url = format!("{}/api/dst/pair", state.cfg.upstream.trim_end_matches('/'));
+    let body = json!({ "code": code, "key": state.identity.public_key(), "signature": state.identity.sign_pair(&code) });
+    let answer = state.http.post(&url).header("content-type", "application/json").body(body.to_string()).send().await;
+    let answer: Value = match answer {
+        Ok(res) => res.text().await.ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null),
+        Err(e) => {
+            say(&state, &format!("Pareamento falhou: {}", e));
+            return false;
+        }
+    };
+    if let Some(server) = answer.get("server_id").and_then(|s| s.as_str()) {
+        if let Err(e) = identity::pin(&identity::home(), &state.cfg.upstream) {
+            say(&state, &format!("Pareado, mas nao consegui gravar o endereco: {}", e));
+        } else {
+            say(&state, &format!("Pareado com o servidor {}", server));
+        }
+        state.blocked.store(false, Ordering::SeqCst);
+        // drop the socket, so the next one starts signed
+        *state.ws_tx.lock().await = None;
+        return true;
+    }
+    let why = match answer.get("error").and_then(|e| e.as_str()) {
+        Some("invalid_code") => "codigo errado ou vencido",
+        Some("too_many_attempts") => "muitas tentativas, espere um minuto",
+        _ => "o painel recusou (versao antiga?)",
+    };
+    say(&state, &format!("Pareamento falhou: {}", why));
+    false
 }
 
 // ─── WebSocket tunnel ───────────────────────────────────────────────────
@@ -242,6 +294,10 @@ async fn connect_ws(state: Arc<AppState>) {
     let mut reconnect_delay = 1000u64;
 
     loop {
+        if state.blocked.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        }
         if state.verbose {
             println!("[relay-ws] connecting to {}", url);
         }
@@ -264,6 +320,8 @@ async fn connect_ws(state: Arc<AppState>) {
                             break;
                         }
                     }
+                    // the sender was dropped (a pairing): closing ends the read loop too
+                    let _ = write.close().await;
                 });
 
                 // Reader loop: dispatch incoming messages.
@@ -320,6 +378,27 @@ async fn handle_ws_message(state: &Arc<AppState>, txt: &str) {
             return;
         }
     };
+
+    // The panel asks who we are when the socket opens.
+    match msg.get("type").and_then(|t| t.as_str()) {
+        Some("challenge") => {
+            if let Some(nonce) = msg.get("nonce").and_then(|n| n.as_str()) {
+                let time = now_ms();
+                let answer = json!({ "type": "auth", "key": state.identity.public_key(), "time": time,
+                    "signature": state.identity.sign_ws(nonce, time) });
+                if let Some(sender) = state.ws_tx.lock().await.as_ref() {
+                    let _ = sender.send(Message::Text(answer.to_string()));
+                }
+            }
+            return;
+        }
+        Some("auth.error") => {
+            say(state, "O painel nao aceitou a assinatura: confira o relogio deste computador");
+            return;
+        }
+        Some("auth.ok") => return,
+        _ => {}
+    }
 
     // Server push: a command was enqueued for this shard. Buffer it locally
     // so the mod's next poll gets it instantly without a round-trip.
@@ -463,6 +542,14 @@ async fn handle(
         println!("[relay] -> {} {}", method, path_and_query);
     }
 
+    if state.blocked.load(Ordering::SeqCst) {
+        return Ok(Response::builder()
+            .status(StatusCode::BAD_GATEWAY)
+            .header("content-type", "application/json")
+            .body(full(json!({ "error": "relay_panel_changed" }).to_string()))
+            .unwrap());
+    }
+
     // Fast path: tunnel DST sync through the persistent WebSocket if it's up.
     if method == hyper::Method::POST && path == "/api/dst/sync" && is_ws_ready(&state) {
         if let Some(resp) = try_ws_sync(&state, &body_bytes).await {
@@ -490,7 +577,8 @@ async fn handle(
         // Strip accept-encoding: let reqwest negotiate + transparently decode
         // compression. Otherwise the upstream's gzip/br body would be forwarded
         // compressed and DST's libcurl (which doesn't decode) gets garbage.
-        if n == "host" || n == "connection" || n == "content-length" || n == "accept-encoding" {
+        // x-dstp-key and friends are ours to set: whatever came in is dropped
+        if n == "host" || n == "connection" || n == "content-length" || n == "accept-encoding" || n.starts_with("x-dstp-") {
             continue;
         }
         if let (Ok(hn), Ok(hv)) = (
@@ -514,6 +602,19 @@ async fn handle(
     if let Some(token) = &state.cfg.token {
         if let Ok(hv) = reqwest::header::HeaderValue::from_str(token) {
             headers.insert("x-dstp-relay-token", hv);
+        }
+    }
+
+    if method == hyper::Method::POST && path == "/api/dst/sync" {
+        let time = now_ms();
+        for (name, value) in [
+            ("x-dstp-key", state.identity.public_key()),
+            ("x-dstp-time", time.to_string()),
+            ("x-dstp-signature", state.identity.sign_http(&path, time, &body_bytes)),
+        ] {
+            if let Ok(hv) = reqwest::header::HeaderValue::from_str(&value) {
+                headers.insert(reqwest::header::HeaderName::from_static(name), hv);
+            }
         }
     }
 
@@ -743,6 +844,8 @@ struct DashSnapshot {
     stats: LatStats,
     history: Vec<(f64, f64)>, // (x, y) points for the latency chart
     paused: bool,
+    notice: String,
+    typing: Option<String>,
 }
 
 fn draw_dashboard(f: &mut ratatui::Frame, cfg: &Config, s: &DashSnapshot) {
@@ -848,16 +951,23 @@ fn draw_dashboard(f: &mut ratatui::Frame, cfg: &Config, s: &DashSnapshot) {
 
     // ── Footer ──
     let hint = if s.paused { "PAUSADO" } else { "ao vivo" };
-    let footer = Paragraph::new(Line::from(vec![
-        Span::styled(format!(" {} ", hint), Style::default().fg(if s.paused { Color::Yellow } else { Color::Green })),
-        Span::styled("·  q sair  ·  espaço pausar  ·  c limpar stats", Style::default().fg(Color::DarkGray)),
-    ]));
+    let footer = Paragraph::new(Line::from(match &s.typing {
+        Some(code) => vec![Span::styled(
+            format!(" Codigo de pareamento: {}_   (Enter confirma, Esc cancela)", code),
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        )],
+        None => vec![
+            Span::styled(format!(" {} ", hint), Style::default().fg(if s.paused { Color::Yellow } else { Color::Green })),
+            Span::styled("·  q sair  ·  espaço pausar  ·  c limpar  ·  p parear  ", Style::default().fg(Color::DarkGray)),
+            Span::styled(s.notice.clone(), Style::default().fg(Color::Cyan)),
+        ],
+    }));
     f.render_widget(footer, chunks[3]);
 }
 
 // Run the interactive dashboard. Owns the terminal until the user presses q
 // (which exits the whole process). Blocking — runs on its own thread.
-fn run_tui(state: Arc<AppState>, cfg: Config) -> std::io::Result<()> {
+fn run_tui(state: Arc<AppState>, cfg: Config, runtime: tokio::runtime::Handle) -> std::io::Result<()> {
     use crossterm::event::{self, Event, KeyCode};
     use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
     use crossterm::execute;
@@ -877,6 +987,7 @@ fn run_tui(state: Arc<AppState>, cfg: Config) -> std::io::Result<()> {
     };
 
     let mut paused = false;
+    let mut typing: Option<String> = None;
     let mut last_tick = std::time::Instant::now();
     let tick = Duration::from_millis(1000);
 
@@ -914,6 +1025,8 @@ fn run_tui(state: Arc<AppState>, cfg: Config) -> std::io::Result<()> {
                 stats,
                 history,
                 paused,
+                notice: state.notice.lock().map(|n| n.clone()).unwrap_or_default(),
+                typing: typing.clone(),
             }
         };
 
@@ -923,7 +1036,28 @@ fn run_tui(state: Arc<AppState>, cfg: Config) -> std::io::Result<()> {
         // Poll keys for up to one tick; redraw when it elapses.
         if event::poll(tick)? {
             if let Event::Key(key) = event::read()? {
+                // Windows reports press and release: only one of them types
+                if key.kind == crossterm::event::KeyEventKind::Release {
+                    continue;
+                }
+                if let Some(code) = typing.as_mut() {
+                    match key.code {
+                        KeyCode::Char(c) if c.is_ascii_alphanumeric() && code.len() < 8 => code.push(c.to_ascii_uppercase()),
+                        KeyCode::Backspace => {
+                            code.pop();
+                        }
+                        KeyCode::Esc => typing = None,
+                        KeyCode::Enter => {
+                            if let Some(code) = typing.take() {
+                                runtime.spawn(pair(state.clone(), code));
+                            }
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
                 match key.code {
+                    KeyCode::Char('p') => typing = Some(String::new()),
                     KeyCode::Char('q') | KeyCode::Esc => {
                         restore();
                         std::process::exit(0);
@@ -987,6 +1121,23 @@ async fn main() {
     // fetch the central config from the dstp-relay repo.
     let cfg = load_config(&http).await;
 
+    let home = identity::home();
+    let identity = match Identity::load(&home) {
+        Ok(id) => id,
+        Err(e) => {
+            eprintln!("[relay] ERRO: nao consegui ler ou criar a chave: {}", e);
+            std::process::exit(1);
+        }
+    };
+    // `--pair CODIGO` (or DSTP_PAIR): pair once, then run as usual.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let code = args
+        .windows(2)
+        .find(|w| w[0] == "--pair")
+        .map(|w| w[1].clone())
+        .or_else(|| std::env::var("DSTP_PAIR").ok().filter(|c| !c.is_empty()));
+    let elsewhere = identity::pinned(&home).is_some_and(|panel| panel != cfg.upstream);
+
     let state = Arc::new(AppState {
         cfg: cfg.clone(),
         verbose,
@@ -1002,7 +1153,17 @@ async fn main() {
         ws_tx: Mutex::new(None),
         ws_pending: Mutex::new(HashMap::new()),
         pushed_commands: Mutex::new(HashMap::new()),
+        identity,
+        blocked: AtomicBool::new(elsewhere),
+        notice: std::sync::Mutex::new(String::new()),
     });
+    if elsewhere {
+        eprintln!("[relay] ATENCAO: o endereco do painel mudou desde o pareamento; pareie de novo (--pair).");
+        say(&state, "Endereco do painel mudou: nada sera enviado ate parear de novo");
+    }
+    if let Some(code) = code {
+        pair(state.clone(), code).await;
+    }
 
     // Start the WS tunnel.
     {
@@ -1017,8 +1178,9 @@ async fn main() {
         let dcfg = cfg.clone();
         // Run the blocking TUI loop on a dedicated thread (crossterm input +
         // ratatui draw are sync; we don't want to block the tokio runtime).
+        let runtime = tokio::runtime::Handle::current();
         std::thread::spawn(move || {
-            if let Err(e) = run_tui(st, dcfg) {
+            if let Err(e) = run_tui(st, dcfg, runtime) {
                 eprintln!("[relay] dashboard error: {}", e);
             }
         });
