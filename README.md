@@ -59,6 +59,7 @@ priority first**:
 | `port` | `DSTP_PORT` | `47834` | Local port to listen on. **Must match the mod's BACKEND_URL port.** |
 | `token` | `DSTP_TOKEN` | `null` | Optional shared secret sent as `X-DSTP-Relay-Token` header |
 | — | `DSTP_ENV` | `prod` | Which entry of the remote config to use (`prod` or `dev`) |
+| — | `DSTP_HOLD_MS` | `50` | How long a poll with no events waits for a command before the relay answers it |
 
 `dev` points the relay at a local backend (`http://localhost:3000`); `prod`
 at the public panel. Run with `DSTP_ENV=dev` while developing.

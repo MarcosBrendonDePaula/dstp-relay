@@ -14,6 +14,7 @@
 //! This is a 1:1 port of the original relay.ts (Bun) to Rust, for a ~400KB
 //! binary instead of 116MB.
 
+mod fast;
 mod identity;
 
 use std::collections::HashMap;
@@ -218,8 +219,10 @@ struct AppState {
     ws_seq: AtomicU64,
     ws_tx: Mutex<Option<mpsc::UnboundedSender<Message>>>,
     ws_pending: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
-    // Local command buffer keyed by shard_id (pushed by backend over WS).
-    pushed_commands: Mutex<HashMap<String, Vec<Value>>>,
+    /// Per shard: the commands waiting for the mod, and whether the panel is answering.
+    shards: fast::Shards,
+    /// How long a poll with nothing to say waits for a command before it is answered.
+    hold: Duration,
 
     identity: Identity,
     /// The panel's clock minus ours, learnt when it refuses a signature.
@@ -357,6 +360,7 @@ async fn connect_ws(state: Arc<AppState>) {
 
                 // Disconnected: tear down.
                 state.ws_ready.store(false, Ordering::SeqCst);
+                state.shards.disconnected();
                 *state.ws_tx.lock().await = None;
                 writer.abort();
                 // Reject all pending requests.
@@ -432,10 +436,7 @@ async fn handle_ws_message(state: &Arc<AppState>, txt: &str) {
             msg.get("shard_id").and_then(|s| s.as_str()),
             msg.get("command"),
         ) {
-            let mut map = state.pushed_commands.lock().await;
-            map.entry(shard_id.to_string())
-                .or_default()
-                .push(command.clone());
+            state.shards.push(shard_id, command.clone());
             if state.verbose {
                 let ctype = command
                     .get("type")
@@ -720,6 +721,15 @@ async fn handle(
     }
 }
 
+fn json_ok(body: String) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/json")
+        .header("content-length", body.len().to_string())
+        .body(full(body))
+        .unwrap()
+}
+
 async fn try_ws_sync(state: &Arc<AppState>, body_bytes: &Bytes) -> Option<Response<Full<Bytes>>> {
     // DST's json.encode emits \' for single quotes (invalid JSON). Fix it.
     let raw = String::from_utf8_lossy(body_bytes);
@@ -736,16 +746,30 @@ async fn try_ws_sync(state: &Arc<AppState>, body_bytes: &Bytes) -> Option<Respon
     let shard_id = sync_payload
         .get("shard_id")
         .and_then(|s| s.as_str())
-        .map(|s| s.to_string());
+        .unwrap_or("")
+        .to_string();
 
-    // Drain locally-buffered commands for this shard.
-    let local_commands: Vec<Value> = match &shard_id {
-        Some(sid) => {
-            let mut map = state.pushed_commands.lock().await;
-            map.remove(sid).unwrap_or_default()
+    // Nothing to deliver and the panel is answering: reply now, send the state behind.
+    if !shard_id.is_empty() && fast::only_state(&sync_payload) && state.shards.panel_is_fresh(&shard_id) && is_ws_ready(state) {
+        if state.shards.begin(&shard_id) {
+            let (st, sid) = (state.clone(), shard_id.clone());
+            tokio::spawn(async move {
+                let started = std::time::Instant::now();
+                let answer = send_sync_via_ws(&st, sync_payload).await.ok();
+                if answer.is_some() {
+                    st.metrics.lock().await.record(started.elapsed().as_secs_f64() * 1000.0);
+                    st.last_upstream_ok_at.store(now_ms(), Ordering::SeqCst);
+                }
+                st.shards.finish(&sid, answer);
+            });
         }
-        None => Vec::new(),
-    };
+        let since = std::time::Instant::now();
+        while since.elapsed() < state.hold && !state.shards.has_commands(&shard_id) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        state.last_sync_transport.store(1, Ordering::SeqCst); // 1 = WS
+        return Some(json_ok(state.shards.answer(&shard_id).to_string()));
+    }
 
     let started = std::time::Instant::now();
     let response = match send_sync_via_ws(state, sync_payload).await {
@@ -754,6 +778,7 @@ async fn try_ws_sync(state: &Arc<AppState>, body_bytes: &Bytes) -> Option<Respon
             if state.verbose {
                 println!("[relay] WS sync failed ({}), falling back to HTTP", e);
             }
+            state.shards.absorb(&shard_id, None);
             return None;
         }
     };
@@ -762,6 +787,7 @@ async fn try_ws_sync(state: &Arc<AppState>, body_bytes: &Bytes) -> Option<Respon
 
     // A refusal must not reach the mod as delivered: it keeps its events on a 503.
     if response.get("error").and_then(|e| e.as_str()) == Some("relay_key_required") {
+        state.shards.absorb(&shard_id, None);
         return Some(
             Response::builder()
                 .status(StatusCode::SERVICE_UNAVAILABLE)
@@ -771,63 +797,22 @@ async fn try_ws_sync(state: &Arc<AppState>, body_bytes: &Bytes) -> Option<Respon
         );
     }
 
-    // Merge + dedupe local (pushed) and remote (drained) commands.
-    let mut by_key: HashMap<String, Value> = HashMap::new();
-    let mut order: Vec<String> = Vec::new();
-    for c in &local_commands {
-        let k = command_key(c);
-        if !by_key.contains_key(&k) {
-            order.push(k.clone());
-        }
-        by_key.insert(k, c.clone());
-    }
-    if let Some(cmds) = response.get("commands").and_then(|c| c.as_array()) {
-        for c in cmds {
-            let k = command_key(c);
-            if !by_key.contains_key(&k) {
-                order.push(k.clone());
-            }
-            by_key.insert(k, c.clone());
-        }
-    }
-    let merged: Vec<Value> = order.into_iter().filter_map(|k| by_key.remove(&k)).collect();
-
-    let mut merged_response = response.clone();
-    if let Value::Object(ref mut map) = merged_response {
-        map.insert("commands".to_string(), Value::Array(merged));
-    }
+    // Any other refusal goes as it is, and the commands stay for a poll that is accepted.
+    let merged_response = if response.get("error").is_some() || !response.is_object() || shard_id.is_empty() {
+        state.shards.absorb(&shard_id, None);
+        response
+    } else {
+        state.shards.absorb(&shard_id, Some(response));
+        state.shards.answer(&shard_id)
+    };
 
     let body_str = merged_response.to_string();
     state.last_upstream_ok_at.store(now_ms(), Ordering::SeqCst);
     if state.verbose {
-        let src = if !local_commands.is_empty() {
-            format!(
-                "{} pushed + {} drained",
-                local_commands.len(),
-                response
-                    .get("commands")
-                    .and_then(|c| c.as_array())
-                    .map(|a| a.len())
-                    .unwrap_or(0)
-            )
-        } else {
-            "backend".to_string()
-        };
-        println!(
-            "[relay] <- WS 200 POST /api/dst/sync ({}b, {})",
-            body_str.len(),
-            src
-        );
+        println!("[relay] <- WS 200 POST /api/dst/sync ({}b)", body_str.len());
     }
 
-    Some(
-        Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", "application/json")
-            .header("content-length", body_str.len().to_string())
-            .body(full(body_str))
-            .unwrap(),
-    )
+    Some(json_ok(body_str))
 }
 
 // ─── Live dashboard (ratatui TUI) ───────────────────────────────────────
@@ -1198,7 +1183,8 @@ async fn main() {
         ws_seq: AtomicU64::new(0),
         ws_tx: Mutex::new(None),
         ws_pending: Mutex::new(HashMap::new()),
-        pushed_commands: Mutex::new(HashMap::new()),
+        shards: fast::Shards::default(),
+        hold: Duration::from_millis(std::env::var("DSTP_HOLD_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(50).min(2000)),
         identity,
         clock_offset: AtomicI64::new(0),
         ws_signed: AtomicBool::new(false),
